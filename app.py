@@ -1,10 +1,10 @@
 
 import io
-import json
 from datetime import date, timedelta
 
 import matplotlib.pyplot as plt
 import pandas as pd
+import requests
 import streamlit as st
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
@@ -12,50 +12,37 @@ from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import inch
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as RLImage
 
-from connectors.hawkin import HawkinConnector
-from connectors.trackman import TrackManConnector
-from connectors.hittrax import HitTraxConnector
-from connectors.blast import BlastConnector
+st.set_page_config(
+    page_title="Ascent PDP Reports",
+    page_icon="⚾",
+    layout="wide",
+)
 
-
-st.set_page_config(page_title="Ascent PDP Reports", page_icon="⚾", layout="wide")
 st.title("ASCENT ATHLETE — PDP REPORTS")
-st.caption("Search an athlete, choose the PDP package window, pull connected testing data, and generate the final report.")
+st.caption("Search an athlete, choose the PDP package window, pull connected data, and generate the final report.")
 
 GOLD = "#866D3B"
 
-def secret(name, default=""):
+def get_secret(name, default=""):
     try:
-        return st.secrets.get(name, default)
+        return st.secrets[name]
     except Exception:
         return default
 
-@st.cache_resource
-def make_connectors():
+def connection_status():
     return {
-        "Hawkin": HawkinConnector(
-            refresh_token=secret("HAWKIN_REFRESH_TOKEN"),
-            base_url=secret("HAWKIN_BASE_URL", "https://cloud.hawkindynamics.com"),
-        ),
-        "TrackMan": TrackManConnector(
-            token_url=secret("TRACKMAN_TOKEN_URL"),
-            data_url=secret("TRACKMAN_DATA_URL"),
-            client_id=secret("TRACKMAN_CLIENT_ID"),
-            client_secret=secret("TRACKMAN_CLIENT_SECRET"),
-            username=secret("TRACKMAN_USERNAME"),
-            password=secret("TRACKMAN_PASSWORD"),
-        ),
-        "HitTrax": HitTraxConnector(
-            api_base=secret("HITTRAX_API_BASE"),
-            api_key=secret("HITTRAX_API_KEY"),
-        ),
-        "Blast": BlastConnector(
-            api_base=secret("BLAST_API_BASE"),
-            api_key=secret("BLAST_API_KEY"),
-        ),
+        "Hawkin": bool(get_secret("HAWKIN_REFRESH_TOKEN")),
+        "TrackMan": all(bool(get_secret(k)) for k in [
+            "TRACKMAN_TOKEN_URL",
+            "TRACKMAN_DATA_URL",
+            "TRACKMAN_CLIENT_ID",
+            "TRACKMAN_CLIENT_SECRET",
+            "TRACKMAN_USERNAME",
+            "TRACKMAN_PASSWORD",
+        ]),
+        "HitTrax": all(bool(get_secret(k)) for k in ["HITTRAX_API_BASE", "HITTRAX_API_KEY"]),
+        "Blast": all(bool(get_secret(k)) for k in ["BLAST_API_BASE", "BLAST_API_KEY"]),
     }
-
-connectors = make_connectors()
 
 def make_chart(title, beginning, final, ylabel):
     fig, ax = plt.subplots(figsize=(6, 3))
@@ -73,16 +60,43 @@ def make_chart(title, beginning, final, ylabel):
 
 def build_pdf(name, start_date, end_date, metrics, summary, sources):
     buf = io.BytesIO()
-    doc = SimpleDocTemplate(buf, pagesize=letter, rightMargin=40, leftMargin=40, topMargin=40, bottomMargin=40)
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=letter,
+        rightMargin=40,
+        leftMargin=40,
+        topMargin=40,
+        bottomMargin=40,
+    )
+
     styles = getSampleStyleSheet()
     gold = colors.HexColor(GOLD)
 
-    title = ParagraphStyle("title", parent=styles["Title"], fontName="Helvetica-Bold",
-                           fontSize=22, leading=26, textColor=colors.HexColor("#111111"), spaceAfter=8)
-    heading = ParagraphStyle("heading", parent=styles["Heading2"], fontName="Helvetica-Bold",
-                             fontSize=14, textColor=gold, spaceBefore=10, spaceAfter=8)
-    body = ParagraphStyle("body", parent=styles["BodyText"], fontName="Helvetica",
-                          fontSize=10.5, leading=14)
+    title = ParagraphStyle(
+        "title",
+        parent=styles["Title"],
+        fontName="Helvetica-Bold",
+        fontSize=22,
+        leading=26,
+        textColor=colors.HexColor("#111111"),
+        spaceAfter=8,
+    )
+    heading = ParagraphStyle(
+        "heading",
+        parent=styles["Heading2"],
+        fontName="Helvetica-Bold",
+        fontSize=14,
+        textColor=gold,
+        spaceBefore=10,
+        spaceAfter=8,
+    )
+    body = ParagraphStyle(
+        "body",
+        parent=styles["BodyText"],
+        fontName="Helvetica",
+        fontSize=10.5,
+        leading=14,
+    )
 
     story = [
         Paragraph("ASCENT ATHLETE", title),
@@ -95,22 +109,22 @@ def build_pdf(name, start_date, end_date, metrics, summary, sources):
         Paragraph(summary, body),
         Spacer(1, 0.2 * inch),
         Paragraph("DATA SOURCES", heading),
-        Paragraph(", ".join(sources) if sources else "Manual review", body),
+        Paragraph(", ".join(sources) if sources else "Manual / demo data", body),
         Spacer(1, 0.25 * inch),
         Paragraph("TESTING RESULTS", heading),
     ]
 
     rows = [["Metric", "Beginning", "Final", "Change"]]
-    for metric in metrics:
-        if metric["beginning"] is None or metric["final"] is None:
+    for m in metrics:
+        b, f = m["beginning"], m["final"]
+        if b is None or f is None:
             continue
-        b, f = metric["beginning"], metric["final"]
         d = f - b
-        suffix = metric.get("suffix", "")
-        decimals = metric.get("decimals", 1)
+        suffix = m.get("suffix", "")
+        decimals = m.get("decimals", 1)
         sign = "+" if d > 0 else ""
         rows.append([
-            metric["label"],
+            m["label"],
             f"{b:.{decimals}f}{suffix}",
             f"{f:.{decimals}f}{suffix}",
             f"{sign}{d:.{decimals}f}{suffix}",
@@ -132,109 +146,157 @@ def build_pdf(name, start_date, end_date, metrics, summary, sources):
     ]))
     story.append(table)
 
-    chart_candidates = [m for m in metrics if m["beginning"] is not None and m["final"] is not None][:2]
-    if chart_candidates:
+    usable = [m for m in metrics if m["beginning"] is not None and m["final"] is not None][:2]
+    if usable:
         story += [Spacer(1, .3*inch), Paragraph("PROGRESSION", heading)]
-        for m in chart_candidates:
+        for m in usable:
             chart = make_chart(m["label"], m["beginning"], m["final"], m.get("suffix","").strip())
             story.append(RLImage(chart, width=6.2*inch, height=3.1*inch))
             story.append(Spacer(1, .1*inch))
 
-    story += [
-        Spacer(1, .2*inch),
-        Paragraph("COACH REVIEW", heading),
-        Paragraph("Review automatically populated metrics before sending the final athlete report.", body)
-    ]
     doc.build(story)
     buf.seek(0)
     return buf.getvalue()
 
+def hawkin_fetch(athlete_name, start_date, end_date):
+    refresh_token = get_secret("HAWKIN_REFRESH_TOKEN")
+    base_url = get_secret("HAWKIN_BASE_URL", "https://cloud.hawkindynamics.com").rstrip("/")
+    if not refresh_token:
+        return {"metrics": {}, "note": "Hawkin token not configured"}
 
-# ------------------------
-# Connection status
-# ------------------------
+    token_resp = requests.get(
+        f"{base_url}/api/token",
+        headers={"Authorization": f"Bearer {refresh_token}"},
+        timeout=20,
+    )
+    token_resp.raise_for_status()
+    token_data = token_resp.json()
+    access_token = token_data.get("access_token") or token_data.get("accessToken")
+    if not access_token:
+        raise RuntimeError("Hawkin did not return an access token.")
+
+    headers = {"Authorization": f"Bearer {access_token}"}
+
+    athletes_resp = requests.get(
+        f"{base_url}/api/v1/athletes",
+        headers=headers,
+        timeout=20,
+    )
+    athletes_resp.raise_for_status()
+    athletes_data = athletes_resp.json()
+    athletes = athletes_data.get("data", athletes_data) if isinstance(athletes_data, dict) else athletes_data
+    athletes = athletes or []
+
+    q = athlete_name.strip().lower()
+    match = None
+    for a in athletes:
+        full = str(
+            a.get("name")
+            or f"{a.get('firstName','')} {a.get('lastName','')}"
+        ).strip()
+        if q in full.lower():
+            match = a
+            break
+
+    if not match:
+        raise ValueError(f"No Hawkin athlete matched '{athlete_name}'")
+
+    # We stop here until the exact test endpoint/schema from your Hawkin account is confirmed.
+    return {
+        "athlete_match": match,
+        "metrics": {},
+        "note": "Athlete match works. Exact Hawkin test-field mapping will be added once your account's test response is confirmed."
+    }
+
+status = connection_status()
+
 st.subheader("Connections")
-status_cols = st.columns(4)
-for col, (name, conn) in zip(status_cols, connectors.items()):
+cols = st.columns(4)
+for col, name in zip(cols, ["Hawkin", "TrackMan", "HitTrax", "Blast"]):
     with col:
-        connected, detail = conn.configured()
-        st.metric(name, "Ready" if connected else "Needs access")
-        st.caption(detail)
+        st.metric(name, "Ready" if status[name] else "Needs access")
 
 st.divider()
 
-# ------------------------
-# Athlete / package
-# ------------------------
-left, right = st.columns([2,1])
-with left:
-    athlete_query = st.text_input("Athlete name", placeholder="Search athlete name")
-with right:
-    package_weeks = st.selectbox("PDP package length", [4, 6, 8, 10, 12, 16], index=2)
+c1, c2, c3 = st.columns([2,1,1])
+with c1:
+    athlete_name = st.text_input("Athlete name", placeholder="Dylan Jester")
+with c2:
+    package_weeks = st.selectbox("Package length", [4, 6, 8, 10, 12, 16], index=2)
+with c3:
+    end_date = st.date_input("Package end date", value=date.today())
 
-end_date = st.date_input("Package end date", date.today())
 start_date = end_date - timedelta(weeks=int(package_weeks))
 st.caption(f"Package window: {start_date.strftime('%b %d, %Y')} → {end_date.strftime('%b %d, %Y')}")
 
-if "pulled" not in st.session_state:
-    st.session_state.pulled = None
+demo_mode = st.checkbox("Use demo data until live vendor access is connected", value=True)
+
+if "result" not in st.session_state:
+    st.session_state.result = None
 
 if st.button("PULL ATHLETE DATA", type="primary", use_container_width=True):
-    if not athlete_query.strip():
+    if not athlete_name.strip():
         st.error("Enter an athlete name first.")
     else:
-        bundle = {"athlete": athlete_query.strip(), "sources": {}, "errors": []}
-        for name, conn in connectors.items():
-            configured, _ = conn.configured()
-            if not configured:
-                continue
-            try:
-                bundle["sources"][name] = conn.fetch_athlete_window(
-                    athlete_query.strip(), start_date, end_date
-                )
-            except Exception as exc:
-                bundle["errors"].append(f"{name}: {exc}")
-        st.session_state.pulled = bundle
+        result = {
+            "athlete": athlete_name.strip(),
+            "sources": [],
+            "errors": [],
+            "metrics": {}
+        }
 
-bundle = st.session_state.pulled
+        if demo_mode:
+            result["sources"].append("Demo data")
+            result["metrics"] = {
+                "bat_speed": {"beginning": 53.1, "final": 57.9},
+                "exit_velocity": {"beginning": 76.4, "final": 82.2},
+                "time_to_contact": {"beginning": 0.15, "final": 0.14},
+                "pitch_velocity": {"beginning": 77.0, "final": 81.2},
+                "strike_pct": {"beginning": 58.0, "final": 69.0},
+                "peak_propulsion_force": {"beginning": 1763.0, "final": 1865.0},
+            }
+        else:
+            if status["Hawkin"]:
+                try:
+                    h = hawkin_fetch(athlete_name.strip(), start_date, end_date)
+                    result["sources"].append("Hawkin")
+                    result["metrics"].update(h.get("metrics", {}))
+                except Exception as e:
+                    result["errors"].append(f"Hawkin: {e}")
 
-if bundle:
-    for err in bundle["errors"]:
-        st.warning(err)
+            if status["TrackMan"]:
+                result["sources"].append("TrackMan")
+                result["errors"].append("TrackMan credentials are present, but your exact API schema still needs mapping.")
 
-    st.subheader("Matched Data")
-    source_tabs = st.tabs(list(bundle["sources"].keys()) or ["No connected sources"])
-    if bundle["sources"]:
-        for tab, (source_name, payload) in zip(source_tabs, bundle["sources"].items()):
-            with tab:
-                st.success(f"{source_name} data pulled")
-                st.json(payload, expanded=False)
-    else:
-        with source_tabs[0]:
-            st.info("No live sources are configured yet. Add credentials in Streamlit Secrets.")
+            if status["HitTrax"]:
+                result["sources"].append("HitTrax")
+                result["errors"].append("HitTrax credentials are present, but the vendor API schema still needs mapping.")
 
-    # Build common metric structure from normalized connector outputs
-    normalized = {}
-    sources_used = []
-    for source_name, payload in bundle["sources"].items():
-        sources_used.append(source_name)
-        for key, value in payload.get("metrics", {}).items():
-            normalized[key] = value
+            if status["Blast"]:
+                result["sources"].append("Blast")
+                result["errors"].append("Blast credentials are present, but the vendor API schema still needs mapping.")
 
-    metric_defs = [
+        st.session_state.result = result
+
+result = st.session_state.result
+
+if result:
+    for e in result["errors"]:
+        st.warning(e)
+
+    defs = [
         ("Bat Speed", "bat_speed", " mph", 1),
         ("Exit Velocity", "exit_velocity", " mph", 1),
         ("Time to Contact", "time_to_contact", " sec", 2),
         ("Throwing Velocity", "pitch_velocity", " mph", 1),
         ("Strike %", "strike_pct", "%", 1),
         ("Peak Propulsion Force", "peak_propulsion_force", "", 0),
-        ("Jump Height", "jump_height", " m", 3),
     ]
 
-    rows = []
-    for label, key, suffix, decimals in metric_defs:
-        pair = normalized.get(key, {})
-        rows.append({
+    report_metrics = []
+    for label, key, suffix, decimals in defs:
+        pair = result["metrics"].get(key, {})
+        report_metrics.append({
             "label": label,
             "beginning": pair.get("beginning"),
             "final": pair.get("final"),
@@ -243,34 +305,44 @@ if bundle:
         })
 
     st.subheader("Report Metrics")
-    df = pd.DataFrame([
-        {
-            "Metric": r["label"],
-            "Beginning": r["beginning"],
-            "Final": r["final"],
-            "Change": None if r["beginning"] is None or r["final"] is None else r["final"] - r["beginning"],
-        }
-        for r in rows
-    ])
-    st.dataframe(df, use_container_width=True, hide_index=True)
+    preview_rows = []
+    for m in report_metrics:
+        b, f = m["beginning"], m["final"]
+        preview_rows.append({
+            "Metric": m["label"],
+            "Beginning": b,
+            "Final": f,
+            "Change": None if b is None or f is None else f - b,
+        })
+    st.dataframe(pd.DataFrame(preview_rows), use_container_width=True, hide_index=True)
 
     improvements = []
-    for r in rows:
-        if r["beginning"] is not None and r["final"] is not None:
-            d = r["final"] - r["beginning"]
-            if r["label"] == "Time to Contact":
-                if d < 0:
-                    improvements.append(f"{r['label']} improved by {abs(d):.{r['decimals']}f}{r['suffix']}")
-            elif d > 0:
-                improvements.append(f"{r['label']} improved by {d:.{r['decimals']}f}{r['suffix']}")
-    summary_default = (
-        f"{bundle['athlete']} completed a {package_weeks}-week PDP package. "
-        + ("; ".join(improvements) + "." if improvements else "Review the connected testing data below for beginning-to-final changes.")
-    )
-    summary = st.text_area("Coach summary", summary_default, height=120)
+    for m in report_metrics:
+        b, f = m["beginning"], m["final"]
+        if b is None or f is None:
+            continue
+        d = f - b
+        if m["label"] == "Time to Contact" and d < 0:
+            improvements.append(f"time to contact improved by {abs(d):.2f} sec")
+        elif m["label"] != "Time to Contact" and d > 0:
+            improvements.append(f"{m['label'].lower()} improved by {d:.{m['decimals']}f}{m['suffix']}")
 
-    pdf = build_pdf(bundle["athlete"], start_date, end_date, rows, summary, sources_used)
-    filename = "_".join(bundle["athlete"].split()) + "_Final_PDP_Report.pdf"
+    summary_default = (
+        f"{result['athlete']} completed a {package_weeks}-week PDP package. "
+        + ("; ".join(improvements) + "." if improvements else "Review the testing results below for beginning-to-final changes.")
+    )
+    summary = st.text_area("Coach summary", value=summary_default, height=120)
+
+    pdf = build_pdf(
+        result["athlete"],
+        start_date,
+        end_date,
+        report_metrics,
+        summary,
+        result["sources"],
+    )
+    filename = "_".join(result["athlete"].split()) + "_Final_PDP_Report.pdf"
+
     st.download_button(
         "GENERATE / DOWNLOAD FINAL PDP REPORT",
         data=pdf,
@@ -280,16 +352,9 @@ if bundle:
         use_container_width=True,
     )
 
-st.divider()
-with st.expander("Admin setup — what credentials are still needed?"):
-    st.markdown("""
-**Hawkin Dynamics:** add the organization refresh token in Streamlit Secrets.
-
-**TrackMan:** add the credentials and production API URLs supplied by TrackMan after Data API access is enabled.
-
-**HitTrax:** add an API base URL and API key if HitTrax grants your facility programmatic access.
-
-**Blast Motion:** add an API base URL and API key if Blast grants your facility programmatic access.
-
-Do not put passwords or API keys directly in GitHub.
-""")
+with st.expander("Admin setup"):
+    st.write(
+        "This stable version always loads even when no vendor credentials are configured. "
+        "Add vendor credentials in Streamlit → Manage app → Settings → Secrets. "
+        "Do not place API keys or passwords in GitHub."
+    )
